@@ -17,7 +17,7 @@ classifier:
   # "yamnet" for the real model, "dummy" to test the pipeline without a model
   # (the dummy just treats any loud clip as glass - never use it for real).
   backend: yamnet
-  model_path: models/yamnet.tflite
+  model_path: models/glass_detector.tflite
   class_map_path: models/yamnet_class_map.csv
   # YAMNet class names that count as glass. Names not found in the class map are skipped.
   glass_classes: ["Glass", "Shatter", "Chink, clink", "Breaking"]
