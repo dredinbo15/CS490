@@ -6,6 +6,10 @@ Works with both YAMNet TFLite variants you may download:
 
 Optionally runs your own trained head model (Phase 2) on YAMNet's embeddings,
 which needs the full model because only it outputs embeddings.
+
+Also works with the trained glass_detector.tflite exported from the Colab notebook:
+fixed 15600-sample input, outputs 521 YAMNet scores plus a single glass probability.
+When that output is present, it is used as the glass score.
 """
 
 import csv
@@ -102,18 +106,23 @@ class YamnetClassifier:
             log.info("Using custom head model %s", c["head_model_path"])
 
         log.info(
-            "YAMNet loaded: %s input, window %d samples, embeddings %s",
+            "YAMNet loaded: %s input, window %d samples, embeddings %s, trained glass detector %s",
             "variable" if self.dynamic else "fixed",
             self.window,
             "yes" if self.embeddings_index is not None else "no",
+            "yes" if self.glass_prob_index is not None else "no",
         )
 
     def _find_outputs(self):
         self.scores_index = None
         self.embeddings_index = None
+        self.glass_prob_index = None  # only our trained glass_detector.tflite has this
         for out in self.interp.get_output_details():
-            last = int(out["shape"][-1]) if len(out["shape"]) else 0
-            if last == NUM_CLASSES and self.scores_index is None:
+            shape = out["shape"]
+            last = int(shape[-1]) if len(shape) else 0
+            if int(np.prod(shape)) == 1 and self.glass_prob_index is None:
+                self.glass_prob_index = out["index"]
+            elif last == NUM_CLASSES and self.scores_index is None:
                 self.scores_index = out["index"]
             elif last == EMBEDDING_SIZE and self.embeddings_index is None:
                 self.embeddings_index = out["index"]
@@ -121,7 +130,7 @@ class YamnetClassifier:
             raise ValueError("Could not find a 521-class score output; is this a YAMNet model?")
 
     def _run(self, chunk):
-        """Run YAMNet on one chunk. Returns (scores [frames, 521], embeddings [frames, 1024] or None)."""
+        """Run the model on one chunk. Returns (scores [frames, 521], embeddings or None, glass_prob or None)."""
         chunk = chunk.astype(np.float32)
         if self.dynamic:
             self.interp.resize_tensor_input(self.input_index, [len(chunk)])
@@ -134,7 +143,10 @@ class YamnetClassifier:
         emb = None
         if self.embeddings_index is not None:
             emb = self.interp.get_tensor(self.embeddings_index).reshape(-1, EMBEDDING_SIZE)
-        return scores, emb
+        glass_prob = None
+        if self.glass_prob_index is not None:
+            glass_prob = float(self.interp.get_tensor(self.glass_prob_index).reshape(-1)[0])
+        return scores, emb, glass_prob
 
     def _chunks(self, samples):
         """Fixed-input models: overlapping windows (50% hop) covering the whole clip."""
@@ -153,20 +165,25 @@ class YamnetClassifier:
             start += hop
 
     def classify(self, samples):
+        glass_probs = []
         if self.dynamic:
             padded = samples if len(samples) >= self.window else np.pad(samples, (0, self.window - len(samples)))
-            all_scores, all_emb = self._run(padded)
+            all_scores, all_emb, _ = self._run(padded)
         else:
             parts = [self._run(chunk) for chunk in self._chunks(samples)]
-            all_scores = np.concatenate([s for s, _ in parts])
-            embs = [e for _, e in parts if e is not None]
+            all_scores = np.concatenate([p[0] for p in parts])
+            embs = [p[1] for p in parts if p[1] is not None]
             all_emb = np.concatenate(embs) if embs else None
+            glass_probs = [p[2] for p in parts if p[2] is not None]
 
         # A glass break is short, so use the loudest frame (max), not the average.
         peak = all_scores.max(axis=0)
         top = [(self.class_names[i], float(peak[i])) for i in np.argsort(peak)[::-1][:5]]
 
-        if self.head is not None:
+        if glass_probs:
+            glass_score = max(glass_probs)
+            source = "trained-detector"
+        elif self.head is not None:
             glass_score = self._head_score(all_emb)
             source = "custom-head"
         else:
